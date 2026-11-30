@@ -19,7 +19,6 @@ from .api import (
     _RECORD_ID_KEYS,
     _RECORD_LIST_KEYS,
     _RECORD_TYPE_KEYS,
-    _RECORD_USER_KEYS,
 )
 from .const import DOMAIN
 
@@ -33,6 +32,7 @@ EVENT_TYPES = [
     "unlock",
     "pin_unlock",
     "fingerprint_unlock",
+    "manual_unlock",
     "app_unlock",
     "auto_lock",
     "alarm",
@@ -41,12 +41,47 @@ EVENT_TYPES = [
     "operation",
 ]
 
+# Numeric codes confirmed against the Philips app's Activities screen
+# (DDL505 lock via DDL208 gateway):
+#   eventCode 1 = locked, eventCode 2 = unlocked
+#   eventSource 4 = fingerprint (pwdNickname names the fingerprint; the master
+#   fingerprint reports userId 254, "Fingerprint 254"), eventSource 9 = inside
+#   handle ("unlocked manually"). eventSource 255 appears on plain lock records.
+EVENT_CODE_LOCK = 1
+EVENT_CODE_UNLOCK = 2
+EVENT_SOURCE_FINGERPRINT = 4
+EVENT_SOURCE_MANUAL = 9
+# The master fingerprint has no editable name; the cloud reports it as userId
+# 254 with the placeholder "Fingerprint 254". The app shows "master fingerprint".
+MASTER_FINGERPRINT_USER_ID = 254
+MASTER_FINGERPRINT_NAME = "Master fingerprint"
+
 
 def _first(record: dict, keys):
     for key in keys:
         if key in record and record[key] not in (None, ""):
             return record[key]
     return None
+
+
+def credential_name(record: dict) -> str | None:
+    """Name of the credential (fingerprint or PIN) a record was made with.
+
+    pwdNickname is the name set in the Philips app (e.g. "Rose"). userNickname
+    is the app account that enrolled the credential, not the person using it,
+    so it is only a last resort.
+    """
+    if (
+        record.get("eventSource") == EVENT_SOURCE_FINGERPRINT
+        and record.get("userId") == MASTER_FINGERPRINT_USER_ID
+    ):
+        return MASTER_FINGERPRINT_NAME
+    return record.get("pwdNickname") or record.get("userNickname") or None
+
+
+def records_from(activity) -> list[dict]:
+    """Public alias used by the sensor platform."""
+    return _records_from(activity)
 
 
 def _records_from(activity) -> list[dict]:
@@ -72,6 +107,19 @@ def _classify(record: dict) -> str:
     exposed in the event attributes for automations to match on precisely. A
     non-empty pwdNickname means a PIN credential was used.
     """
+    code = record.get("eventCode")
+    source = record.get("eventSource")
+    if code == EVENT_CODE_UNLOCK:
+        if source == EVENT_SOURCE_FINGERPRINT:
+            return "fingerprint_unlock"
+        if source == EVENT_SOURCE_MANUAL:
+            return "manual_unlock"
+        if record.get("pwdNickname"):
+            return "pin_unlock"
+        return "unlock"
+    if code == EVENT_CODE_LOCK:
+        return "lock"
+
     raw = _first(record, _RECORD_TYPE_KEYS)
     text = str(raw).lower() if raw is not None else ""
     # String-typed records (if the API ever returns them) keep the old keywords.
@@ -125,30 +173,41 @@ class PhilipsActivityEvent(CoordinatorEntity, EventEntity):
         if not records:
             return
 
-        newest = records[0]
-        record_id = _first(newest, _RECORD_ID_KEYS)
+        newest_id = _first(records[0], _RECORD_ID_KEYS)
 
         # On the first poll, remember where we are without firing a burst of
         # historical events.
         if self._last_record_id is None:
-            self._last_record_id = record_id
+            self._last_record_id = newest_id
             return
 
-        if record_id == self._last_record_id:
+        if newest_id == self._last_record_id:
             return
-        self._last_record_id = record_id
 
-        event_type = _classify(newest)
-        attributes = {
-            "user": _first(newest, _RECORD_USER_KEYS),
-            "record_id": record_id,
-            # Raw codes so automations can match precisely on the real values.
-            "event_code": newest.get("eventCode"),
-            "event_type_code": newest.get("eventType"),
-            "event_source": newest.get("eventSource"),
-            "pin_nickname": newest.get("pwdNickname") or None,
-            "raw": newest,
-        }
-        _LOGGER.debug("event: firing %s for esn=%s", event_type, self._esn)
-        self._trigger_event(event_type, attributes)
-        super()._handle_coordinator_update()
+        # Records arrive newest first. Fire every record newer than the last one
+        # seen, oldest first, so a short unlock-then-auto-lock sequence between
+        # two polls still produces the unlock event (and who did it).
+        new_records = []
+        for record in records:
+            if _first(record, _RECORD_ID_KEYS) == self._last_record_id:
+                break
+            new_records.append(record)
+        self._last_record_id = newest_id
+
+        for record in reversed(new_records):
+            event_type = _classify(record)
+            attributes = {
+                "user": credential_name(record),
+                "user_id": record.get("userId"),
+                "record_id": _first(record, _RECORD_ID_KEYS),
+                "time": record.get("timesTamp") or record.get("createTime"),
+                # Raw codes so automations can match precisely on the real values.
+                "event_code": record.get("eventCode"),
+                "event_type_code": record.get("eventType"),
+                "event_source": record.get("eventSource"),
+                "pin_nickname": credential_name(record),
+                "raw": record,
+            }
+            _LOGGER.debug("event: firing %s for esn=%s", event_type, self._esn)
+            self._trigger_event(event_type, attributes)
+            self.async_write_ha_state()
