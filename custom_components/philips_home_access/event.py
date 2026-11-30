@@ -19,7 +19,6 @@ from .api import (
     _RECORD_ID_KEYS,
     _RECORD_LIST_KEYS,
     _RECORD_TYPE_KEYS,
-    _RECORD_USER_KEYS,
 )
 from .const import DOMAIN
 
@@ -52,6 +51,10 @@ EVENT_CODE_LOCK = 1
 EVENT_CODE_UNLOCK = 2
 EVENT_SOURCE_FINGERPRINT = 4
 EVENT_SOURCE_MANUAL = 9
+# The master fingerprint has no editable name; the cloud reports it as userId
+# 254 with the placeholder "Fingerprint 254". The app shows "master fingerprint".
+MASTER_FINGERPRINT_USER_ID = 254
+MASTER_FINGERPRINT_NAME = "Master fingerprint"
 
 
 def _first(record: dict, keys):
@@ -59,6 +62,26 @@ def _first(record: dict, keys):
         if key in record and record[key] not in (None, ""):
             return record[key]
     return None
+
+
+def credential_name(record: dict) -> str | None:
+    """Name of the credential (fingerprint or PIN) a record was made with.
+
+    pwdNickname is the name set in the Philips app (e.g. "Rose"). userNickname
+    is the app account that enrolled the credential, not the person using it,
+    so it is only a last resort.
+    """
+    if (
+        record.get("eventSource") == EVENT_SOURCE_FINGERPRINT
+        and record.get("userId") == MASTER_FINGERPRINT_USER_ID
+    ):
+        return MASTER_FINGERPRINT_NAME
+    return record.get("pwdNickname") or record.get("userNickname") or None
+
+
+def records_from(activity) -> list[dict]:
+    """Public alias used by the sensor platform."""
+    return _records_from(activity)
 
 
 def _records_from(activity) -> list[dict]:
@@ -174,7 +197,7 @@ class PhilipsActivityEvent(CoordinatorEntity, EventEntity):
         for record in reversed(new_records):
             event_type = _classify(record)
             attributes = {
-                "user": _first(record, _RECORD_USER_KEYS),
+                "user": credential_name(record),
                 "user_id": record.get("userId"),
                 "record_id": _first(record, _RECORD_ID_KEYS),
                 "time": record.get("timesTamp") or record.get("createTime"),
@@ -182,7 +205,7 @@ class PhilipsActivityEvent(CoordinatorEntity, EventEntity):
                 "event_code": record.get("eventCode"),
                 "event_type_code": record.get("eventType"),
                 "event_source": record.get("eventSource"),
-                "pin_nickname": record.get("pwdNickname") or None,
+                "pin_nickname": credential_name(record),
                 "raw": record,
             }
             _LOGGER.debug("event: firing %s for esn=%s", event_type, self._esn)
